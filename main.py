@@ -428,42 +428,48 @@ def evaluate_market_bar(candles, cfg):
     return None, {}, debug_info
 
 def build_signal_message(action, data, cfg):
-    symbol = "Gold (XAUUSD)"
-    timeframe = cfg.get("interval", "5m")
+    tf = cfg.get("interval", "5m").upper()
+    is_buy = (action == "BUY")
+    arrow = "▲" if is_buy else "▼"
+    dot = "🟢" if is_buy else "🔴"
     fmt = "{:.2f}"
+    return (
+        f"{arrow} <b>XAUUSD | {action} ({tf})</b> {dot}\n"
+        "───────────────\n"
+        f"Entry  : <code>{fmt.format(data['entry'])}</code>\n"
+        f"SL     : <code>{fmt.format(data['sl'])}</code>\n"
+        "───────────────\n"
+        f"TP 1   : <code>{fmt.format(data['tp1'])}</code> · {cfg['tp1_rr']}R\n"
+        f"TP 2   : <code>{fmt.format(data['tp2'])}</code> · {cfg['tp2_rr']}R\n"
+        f"TP 3   : <code>{fmt.format(data['tp3'])}</code> · {cfg['tp3_rr']}R\n"
+        "───────────────\n"
+        "<i>SHENEX VIP</i>"
+    )
 
-    if action == "BUY":
+def build_trade_update_message(event, price, cfg, entry=None):
+    div = "───────────────\n"
+    footer = "<i>SHENEX VIP</i>"
+    if event == "TP1":
         return (
-            "🚀 <b>SHENEX VIP BUY SIGNAL</b> 🚀\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"📊 <b>Asset:</b> {symbol} ({timeframe})\n"
-            "🎯 <b>Action:</b> BUY NOW 🟢\n"
-            f"💵 <b>Entry:</b> {fmt.format(data['entry'])}\n"
-            f"🛑 <b>Stop Loss:</b> {fmt.format(data['sl'])}\n"
-            f"🎯 <b>TP1 ({cfg['tp1_rr']} RR):</b> {fmt.format(data['tp1'])}\n"
-            f"🎯 <b>TP2 ({cfg['tp2_rr']} RR):</b> {fmt.format(data['tp2'])}\n"
-            f"🎯 <b>TP3 ({cfg['tp3_rr']} RR):</b> {fmt.format(data['tp3'])}\n"
-            f"⚡ <b>Reason:</b> [{data['reason']}]\n"
-            f"🔒 <b>Trend:</b> {data['trend']}\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "💡 <i>Move SL to Breakeven after TP1 hit!</i>"
+            f"✓ <b>XAUUSD | TP 1 HIT (+{cfg['tp1_rr']}R)</b>\n{div}"
+            f"Price  : <code>{price:.2f}</code>\n"
+            f"Action : Move SL to BE (<code>{entry:.2f}</code>)\n{div}{footer}"
         )
-    else:
+    if event == "TP2":
         return (
-            "🚨 <b>SHENEX VIP SELL SIGNAL</b> 🚨\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"📊 <b>Asset:</b> {symbol} ({timeframe})\n"
-            "🎯 <b>Action:</b> SELL NOW 🔴\n"
-            f"💵 <b>Entry:</b> {fmt.format(data['entry'])}\n"
-            f"🛑 <b>Stop Loss:</b> {fmt.format(data['sl'])}\n"
-            f"🎯 <b>TP1 ({cfg['tp1_rr']} RR):</b> {fmt.format(data['tp1'])}\n"
-            f"🎯 <b>TP2 ({cfg['tp2_rr']} RR):</b> {fmt.format(data['tp2'])}\n"
-            f"🎯 <b>TP3 ({cfg['tp3_rr']} RR):</b> {fmt.format(data['tp3'])}\n"
-            f"⚡ <b>Reason:</b> [{data['reason']}]\n"
-            f"🔒 <b>Trend:</b> {data['trend']}\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "💡 <i>Move SL to Breakeven after TP1 hit!</i>"
+            f"✓ <b>XAUUSD | TP 2 HIT (+{cfg['tp2_rr']}R)</b>\n{div}"
+            f"Price  : <code>{price:.2f}</code>\n"
+            f"Action : Trail SL to TP 1\n{div}{footer}"
         )
+    if event == "TP3":
+        return (
+            f"✓ <b>XAUUSD | TP 3 FULL HIT (+{cfg['tp3_rr']}R)</b>\n{div}"
+            f"Price  : <code>{price:.2f}</code>\n{div}{footer}"
+        )
+    return (
+        f"✕ <b>XAUUSD | SL HIT</b>\n{div}"
+        f"Exit   : <code>{price:.2f}</code>\n{div}{footer}"
+    )
 
 def main():
     print("=" * 80)
@@ -518,16 +524,13 @@ def main():
     print(f"[SYNC COMPLETE] Active Wave State: {wave_desc}", flush=True)
 
     startup_msg = (
-        "🚀 <b>SHENEX FLOW SCALPER PRO v4.0 ACTIVE!</b> 🚀\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"📊 <b>Asset:</b> Gold (XAUUSD) ({cfg['interval']})\n"
-        f"🏛️ <b>Trading Session:</b> {cfg['session_start']} - {cfg['session_end']} (SL Time 🇱🇰)\n"
-        f"🎯 <b>Target Strategy:</b> TP1 ({cfg['tp1_rr']} RR) • TP2 ({cfg['tp2_rr']} RR) • TP3 ({cfg['tp3_rr']} RR)\n"
-        f"🛑 <b>Stop Loss:</b> Dynamic ATR ({cfg['sl_atr_mult']} Multiplier)\n"
-        "💎 <b>Confirmations:</b> EMA 7/21 Cloud • 50 EMA Macro Lock • BOS • FVG & Sweeps\n"
-        "🤖 <b>Status:</b> 24/7 Live Scanner Synced with TradingView PRO\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "👑 <i>Prepared for Pure Sniper Signals!</i>"
+        "● <b>XAUUSD | SYSTEM ACTIVE</b>\n"
+        "───────────────\n"
+        f"Timeframe : {cfg['interval'].upper()}\n"
+        f"Session   : {cfg['session_start']} - {cfg['session_end']} (SLT)\n"
+        f"Targets   : {cfg['tp1_rr']}R · {cfg['tp2_rr']}R · {cfg['tp3_rr']}R\n"
+        "───────────────\n"
+        "<i>SHENEX VIP</i>"
     )
     send_telegram(token, target_chats, startup_msg)
     print("\n[ACTIVE] Live scanner monitoring market 24/7. Press Ctrl+C to stop.\n", flush=True)
@@ -556,128 +559,35 @@ def main():
                 t_tp1 = active_trade["tp1"]
                 t_tp2 = active_trade["tp2"]
                 t_tp3 = active_trade["tp3"]
+                side_lbl = "BUY" if t_dir == 1 else "SELL"
 
-                # High/Low of current active candle
                 c_h = current_candle["high"]
                 c_l = current_candle["low"]
 
-                if t_dir == 1: # BUY Trade
-                    # Check TP1
-                    if c_h >= t_tp1 and not active_trade.get("tp1_hit"):
-                        active_trade["tp1_hit"] = True
-                        tp1_msg = (
-                            "🎯 <b>SHENEX VIP: TP1 HIT! (+1.5 RR)</b> 🟢\n"
-                            "━━━━━━━━━━━━━━━━━━\n"
-                            f"📊 <b>Asset:</b> Gold (M5)\n"
-                            f"💵 <b>Price Reached:</b> {live_price:.2f}\n"
-                            f"💰 <b>Secure:</b> Lock partial profit now!\n"
-                            f"🛡️ <b>Action:</b> Move Stop Loss to Entry ({t_entry:.2f}) for Risk-Free Trade!\n"
-                            "━━━━━━━━━━━━━━━━━━"
-                        )
-                        send_telegram(token, target_chats, tp1_msg)
-                        print(f"[TRADE UPDATE] BUY TP1 Hit at {live_price:.2f}!", flush=True)
+                hit_tp1 = (c_h >= t_tp1) if t_dir == 1 else (c_l <= t_tp1)
+                hit_tp2 = (c_h >= t_tp2) if t_dir == 1 else (c_l <= t_tp2)
+                hit_tp3 = (c_h >= t_tp3) if t_dir == 1 else (c_l <= t_tp3)
+                hit_sl  = (c_l <= t_sl)  if t_dir == 1 else (c_h >= t_sl)
 
-                    # Check TP2
-                    if c_h >= t_tp2 and not active_trade.get("tp2_hit"):
-                        active_trade["tp2_hit"] = True
-                        tp2_msg = (
-                            "🔥 <b>SHENEX VIP: TP2 HIT! (+2.5 RR)</b> 🟢\n"
-                            "━━━━━━━━━━━━━━━━━━\n"
-                            f"📊 <b>Asset:</b> Gold (M5)\n"
-                            f"💵 <b>Price Reached:</b> {live_price:.2f}\n"
-                            "💰 <b>Super Profits Locked! Trail SL to TP1.</b>\n"
-                            "━━━━━━━━━━━━━━━━━━"
-                        )
-                        send_telegram(token, target_chats, tp2_msg)
-                        print(f"[TRADE UPDATE] BUY TP2 Hit at {live_price:.2f}!", flush=True)
+                if hit_tp1 and not active_trade.get("tp1_hit"):
+                    active_trade["tp1_hit"] = True
+                    send_telegram(token, target_chats, build_trade_update_message("TP1", live_price, cfg, t_entry))
+                    print(f"[TRADE UPDATE] {side_lbl} TP1 Hit at {live_price:.2f}!", flush=True)
 
-                    # Check TP3
-                    if c_h >= t_tp3:
-                        tp3_msg = (
-                            "🏆 <b>SHENEX VIP: TP3 FULL TARGET HIT! (+3.5 RR)</b> 🟢\n"
-                            "━━━━━━━━━━━━━━━━━━\n"
-                            f"📊 <b>Asset:</b> Gold (M5)\n"
-                            f"💵 <b>Price Reached:</b> {live_price:.2f}\n"
-                            "👑 <b>Full Target Achieved! Trade Closed with Massive Win!</b>\n"
-                            "━━━━━━━━━━━━━━━━━━"
-                        )
-                        send_telegram(token, target_chats, tp3_msg)
-                        print(f"[TRADE UPDATE] BUY TP3 Full Target Smashed at {live_price:.2f}!", flush=True)
-                        active_trade = None
+                if hit_tp2 and not active_trade.get("tp2_hit"):
+                    active_trade["tp2_hit"] = True
+                    send_telegram(token, target_chats, build_trade_update_message("TP2", live_price, cfg))
+                    print(f"[TRADE UPDATE] {side_lbl} TP2 Hit at {live_price:.2f}!", flush=True)
 
-                    # Check SL
-                    elif c_l <= t_sl:
-                        sl_msg = (
-                            "🛑 <b>SHENEX VIP: STOP LOSS HIT</b> 🔴\n"
-                            "━━━━━━━━━━━━━━━━━━\n"
-                            f"📊 <b>Asset:</b> Gold (M5)\n"
-                            f"🛑 <b>Exit Price:</b> {t_sl:.2f}\n"
-                            "📉 <i>Risk strictly contained. Wait for the next high-conviction sniper entry.</i>\n"
-                            "━━━━━━━━━━━━━━━━━━"
-                        )
-                        send_telegram(token, target_chats, sl_msg)
-                        print(f"[TRADE UPDATE] BUY SL Hit at {t_sl:.2f}.", flush=True)
-                        active_trade = None
-                        last_signal_state = 0
-
-                elif t_dir == -1: # SELL Trade
-                    # Check TP1
-                    if c_l <= t_tp1 and not active_trade.get("tp1_hit"):
-                        active_trade["tp1_hit"] = True
-                        tp1_msg = (
-                            "🎯 <b>SHENEX VIP: TP1 HIT! (+1.5 RR)</b> 🔴\n"
-                            "━━━━━━━━━━━━━━━━━━\n"
-                            f"📊 <b>Asset:</b> Gold (M5)\n"
-                            f"💵 <b>Price Reached:</b> {live_price:.2f}\n"
-                            f"💰 <b>Secure:</b> Lock partial profit now!\n"
-                            f"🛡️ <b>Action:</b> Move Stop Loss to Entry ({t_entry:.2f}) for Risk-Free Trade!\n"
-                            "━━━━━━━━━━━━━━━━━━"
-                        )
-                        send_telegram(token, target_chats, tp1_msg)
-                        print(f"[TRADE UPDATE] SELL TP1 Hit at {live_price:.2f}!", flush=True)
-
-                    # Check TP2
-                    if c_l <= t_tp2 and not active_trade.get("tp2_hit"):
-                        active_trade["tp2_hit"] = True
-                        tp2_msg = (
-                            "🔥 <b>SHENEX VIP: TP2 HIT! (+2.5 RR)</b> 🔴\n"
-                            "━━━━━━━━━━━━━━━━━━\n"
-                            f"📊 <b>Asset:</b> Gold (M5)\n"
-                            f"💵 <b>Price Reached:</b> {live_price:.2f}\n"
-                            "💰 <b>Super Profits Locked! Trail SL to TP1.</b>\n"
-                            "━━━━━━━━━━━━━━━━━━"
-                        )
-                        send_telegram(token, target_chats, tp2_msg)
-                        print(f"[TRADE UPDATE] SELL TP2 Hit at {live_price:.2f}!", flush=True)
-
-                    # Check TP3
-                    if c_l <= t_tp3:
-                        tp3_msg = (
-                            "🏆 <b>SHENEX VIP: TP3 FULL TARGET HIT! (+3.5 RR)</b> 🔴\n"
-                            "━━━━━━━━━━━━━━━━━━\n"
-                            f"📊 <b>Asset:</b> Gold (M5)\n"
-                            f"💵 <b>Price Reached:</b> {live_price:.2f}\n"
-                            "👑 <b>Full Target Achieved! Trade Closed with Massive Win!</b>\n"
-                            "━━━━━━━━━━━━━━━━━━"
-                        )
-                        send_telegram(token, target_chats, tp3_msg)
-                        print(f"[TRADE UPDATE] SELL TP3 Full Target Smashed at {live_price:.2f}!", flush=True)
-                        active_trade = None
-
-                    # Check SL
-                    elif c_h >= t_sl:
-                        sl_msg = (
-                            "🛑 <b>SHENEX VIP: STOP LOSS HIT</b> 🔴\n"
-                            "━━━━━━━━━━━━━━━━━━\n"
-                            f"📊 <b>Asset:</b> Gold (M5)\n"
-                            f"🛑 <b>Exit Price:</b> {t_sl:.2f}\n"
-                            "📉 <i>Risk strictly contained. Wait for the next high-conviction sniper entry.</i>\n"
-                            "━━━━━━━━━━━━━━━━━━"
-                        )
-                        send_telegram(token, target_chats, sl_msg)
-                        print(f"[TRADE UPDATE] SELL SL Hit at {t_sl:.2f}.", flush=True)
-                        active_trade = None
-                        last_signal_state = 0
+                if hit_tp3:
+                    send_telegram(token, target_chats, build_trade_update_message("TP3", live_price, cfg))
+                    print(f"[TRADE UPDATE] {side_lbl} TP3 Full Target Smashed at {live_price:.2f}!", flush=True)
+                    active_trade = None
+                elif hit_sl:
+                    send_telegram(token, target_chats, build_trade_update_message("SL", t_sl, cfg))
+                    print(f"[TRADE UPDATE] {side_lbl} SL Hit at {t_sl:.2f}.", flush=True)
+                    active_trade = None
+                    last_signal_state = 0
 
             # -------------------------------------------------------------
             # 2. NEW BAR SIGNAL EVALUATION (Fires only on Bar Close)
