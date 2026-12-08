@@ -14,18 +14,21 @@
 """
 
 import os
+import re
 import sys
 import time
 import json
 import math
 import datetime
+import threading
 import requests
 
 CONFIG_FILE = "shenex_config.json"
 
 DEFAULT_CONFIG = {
     "bot_token": "8731655819:AAHlaeqEdPerKFF3DikMN4mptdEnnbbIkCQ",
-    "chat_id": "-1004444243332",
+    "chat_id": "",
+    "free_channel_id": "",
     "personal_chat_id": "7859791756",
     "symbol": "XAUUSD",
     "interval": "5m",
@@ -33,6 +36,8 @@ DEFAULT_CONFIG = {
     "ema_slow": 21,
     "ema_base": 50,
     "use_trend_filter": True,
+    "use_htf_filter": False,
+    "max_ema21_dist_atr": 0.0,
     "min_body_percent": 45.0,
     "delta_surge_mult": 1.1,
     "bos_lookback": 8,
@@ -46,8 +51,8 @@ DEFAULT_CONFIG = {
     "cooldown_bars": 8,
     "sl_atr_mult": 1.5,
     "tp1_rr": 1.5,
-    "tp2_rr": 2.5,
-    "tp3_rr": 3.5,
+    "tp2_rr": 2.0,
+    "tp3_rr": 3.0,
     "session_start": "05:00",
     "session_end": "23:00",
     "session_tz_offset_hours": 5.5  # Sri Lanka / UTC+5:30
@@ -72,22 +77,29 @@ def save_config(cfg):
     except Exception as e:
         print(f"[ERROR] Could not save config: {e}")
 
-def send_telegram(token, chat_ids, message):
+def send_telegram(token, chat_ids, message, reply_markup=None):
     if not token or not chat_ids:
-        return
+        return None
     if isinstance(chat_ids, (str, int)):
         chat_ids = [chat_ids]
     url = f"https://api.telegram.org/bot{token}/sendMessage"
+    last_resp = None
     for cid in chat_ids:
+        if not cid:
+            continue
         payload = {
             "chat_id": cid,
             "text": message,
             "parse_mode": "HTML"
         }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
-            requests.post(url, json=payload, timeout=8)
+            r = requests.post(url, json=payload, timeout=8)
+            last_resp = r.json() if r.headers.get("content-type", "").startswith("application/json") else None
         except Exception as e:
             print(f"[ERROR] Failed to send Telegram alert to {cid}: {e}", flush=True)
+    return last_resp
 
 def calc_ema(values, length):
     if len(values) < length:
@@ -108,11 +120,30 @@ def calc_atr(highs, lows, closes, length=14):
             trs.append(tr)
     return calc_ema(trs, length)
 
-def is_time_allowed(timestamp_ms, start_str="05:00", end_str="23:00", tz_offset_hours=5.5):
+def is_time_allowed(timestamp_ms, start_str="07:00", end_str="23:00", tz_offset_hours=5.5):
     utc_dt = datetime.datetime.fromtimestamp(timestamp_ms / 1000, datetime.timezone.utc)
+    wd = utc_dt.weekday()  # Mon=0 .. Sun=6
+    # Forex Spot Gold is closed Fri 22:00 UTC through Sun 22:00 UTC
+    if wd == 5 or (wd == 6 and utc_dt.hour < 22) or (wd == 4 and utc_dt.hour >= 22):
+        local_dt = utc_dt + datetime.timedelta(hours=tz_offset_hours)
+        return False, local_dt.strftime("%H:%M")
     local_dt = utc_dt + datetime.timedelta(hours=tz_offset_hours)
     t_str = local_dt.strftime("%H:%M")
     return start_str <= t_str <= end_str, t_str
+
+def _get_htf_15m_bias(candles, ema_slow=21, ema_base=50):
+    """Resample 5m candles to 15m and return (htf_bull, htf_bear) to block counter-trend traps."""
+    buckets = {}
+    for c in candles:
+        b = (c["time"] // 900000) * 900000
+        buckets[b] = c["close"]
+    if len(buckets) < ema_base + 5:
+        return True, True
+    closes_15 = [buckets[k] for k in sorted(buckets)]
+    ema21_15 = calc_ema(closes_15, ema_slow)
+    ema50_15 = calc_ema(closes_15, ema_base)
+    c15 = closes_15[-1]
+    return (c15 > ema50_15[-1] and ema21_15[-1] > ema50_15[-1]), (c15 < ema50_15[-1] and ema21_15[-1] < ema50_15[-1])
 
 def fetch_spot_gold_price():
     """Fetch live Forex Spot Gold (OANDA:XAUUSD) price for basis calibration."""
@@ -172,7 +203,7 @@ def _calibrate_to_spot_gold(candles):
         c["close"] += offset
     return candles
 
-def fetch_candles(symbol="XAUUSD", interval="5m", limit=250):
+def fetch_candles(symbol="XAUUSD", interval="5m", limit=600):
     """
     Fetches live 5m candles for Gold (XAUUSD) calibrated to OANDA:XAUUSD spot price.
     Uses Bybit XAUUSDT as primary bar source, falling back to Binance Futures XAUUSDT
@@ -344,17 +375,15 @@ def evaluate_market_bar(candles, cfg):
     sweep_buy  = cfg["use_sweep_signals"] and swept_sell_side and is_bull_regime and (c_close > c_open) and buy_flow_valid
     sweep_sell = cfg["use_sweep_signals"] and swept_buy_side  and is_bear_regime and (c_close < c_open) and sell_flow_valid
 
-    # 6. Signal Triggers
-    ema21_cross_up_50   = ema21[-2] <= ema50[-2] and ema21[-1] > ema50[-1]
-    ema21_cross_down_50 = ema21[-2] >= ema50[-2] and ema21[-1] < ema50[-1]
-    trend_breakout_up   = ((closes[-2] <= ema50[-2] and c_close > ema50[-1]) or (ema21_cross_up_50 and is_bull_regime)) and is_bull_cloud
-    trend_breakout_down = ((closes[-2] >= ema50[-2] and c_close < ema50[-1]) or (ema21_cross_down_50 and is_bear_regime)) and is_bear_cloud
+    # 6. Signal Triggers (Exact original Pine Script logic)
+    trend_breakout_up   = (closes[-2] <= ema50[-2] and c_close > ema50[-1]) and is_bull_cloud
+    trend_breakout_down = (closes[-2] >= ema50[-2] and c_close < ema50[-1]) and is_bear_cloud
 
     trend_cross_up   = (ema7[-2] <= ema21[-2] and ema7[-1] > ema21[-1]) and is_bull_regime and not is_ribbon_tangled
     trend_cross_down = (ema7[-2] >= ema21[-2] and ema7[-1] < ema21[-1]) and is_bear_regime and not is_ribbon_tangled
 
-    bos_break_up   = (c_close > prev_structure_high) and (closes[-2] <= prev_structure_high_prev or not is_bull_regime_prev) and is_bull_regime and is_bull_cloud
-    bos_break_down = (c_close < prev_structure_low)  and (closes[-2] >= prev_structure_low_prev  or not is_bear_regime_prev) and is_bear_regime and is_bear_cloud
+    bos_break_up   = (closes[-2] <= prev_structure_high_prev and c_close > prev_structure_high) and is_bull_regime and is_bull_cloud
+    bos_break_down = (closes[-2] >= prev_structure_low_prev  and c_close < prev_structure_low)  and is_bear_regime and is_bear_cloud
 
     fvg_entry_up   = cfg["use_fvg_retest"] and fvg_retest_buy  and is_bull_regime
     fvg_entry_down = cfg["use_fvg_retest"] and fvg_retest_sell and is_bear_regime
@@ -370,6 +399,18 @@ def evaluate_market_bar(candles, cfg):
 
     raw_buy_trigger  = buy_event  and is_strong_body and buy_flow_valid  and is_bull_regime and not is_bear_regime and (c_close > c_open)
     raw_sell_trigger = sell_event and is_strong_body and sell_flow_valid and is_bear_regime and not is_bull_regime and (c_close < c_open)
+
+    # Optional Anti-Trap Filters (disabled when set to False / 0)
+    if cfg.get("use_htf_filter", False):
+        htf_bull, htf_bear = _get_htf_15m_bias(candles, cfg["ema_slow"], cfg["ema_base"])
+        raw_buy_trigger  = raw_buy_trigger and htf_bull
+        raw_sell_trigger = raw_sell_trigger and htf_bear
+
+    max_dist_atr = cfg.get("max_ema21_dist_atr", 0.0)
+    if max_dist_atr and max_dist_atr > 0 and atr14[-1] > 0:
+        not_overextended = abs(c_close - ema21[-1]) <= (atr14[-1] * max_dist_atr)
+        raw_buy_trigger  = raw_buy_trigger and not_overextended
+        raw_sell_trigger = raw_sell_trigger and not_overextended
 
     # Time Filter
     time_allowed, local_time_str = is_time_allowed(c_time, cfg["session_start"], cfg["session_end"], cfg["session_tz_offset_hours"])
@@ -471,6 +512,270 @@ def build_trade_update_message(event, price, cfg, entry=None):
         f"Exit   : <code>{price:.2f}</code>\n{div}{footer}"
     )
 
+def _tg_api(token, method, payload, timeout=10):
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=timeout)
+        return r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    except Exception:
+        return {}
+
+def build_manual_signal_card(action, entry, sl, tps, cfg):
+    tf = cfg.get("interval", "5m").upper()
+    is_buy = (action == "BUY")
+    arrow = "▲" if is_buy else "▼"
+    dot = "🟢" if is_buy else "🔴"
+    risk = max(abs(entry - sl), 0.01)
+
+    tp_lines = []
+    if len(tps) == 1:
+        rr = round(abs(tps[0] - entry) / risk, 1)
+        tp_lines.append(f"TP     : <code>{tps[0]:.2f}</code> · {rr}R")
+    else:
+        for idx, tp in enumerate(tps[:3], start=1):
+            rr = round(abs(tp - entry) / risk, 1)
+            tp_lines.append(f"TP {idx}   : <code>{tp:.2f}</code> · {rr}R")
+
+    return (
+        f"{arrow} <b>XAUUSD | {action} ({tf})</b> {dot}\n"
+        "───────────────\n"
+        f"Entry  : <code>{entry:.2f}</code>\n"
+        f"SL     : <code>{sl:.2f}</code>\n"
+        "───────────────\n"
+        + "\n".join(tp_lines) + "\n"
+        "───────────────\n"
+        "<i>SHENEX VIP</i>"
+    )
+
+def parse_manual_command(text, cfg):
+    """Parse manual signal like 'b 3780.5 3772 3806' or bare numbers '3770.229 3778.021 3753.426'."""
+    stripped = text.strip()
+    m = re.match(r"^[!/]?(b|buy|s|sell)(!?)\s+(.+)$", stripped, re.IGNORECASE)
+    if m:
+        side_tok, bang, rest = m.group(1).lower(), m.group(2), m.group(3)
+        action = "BUY" if side_tok.startswith("b") else "SELL"
+        nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", rest)]
+    else:
+        # Also allow bare numbers like: "3770.229 3778.021 3753.426" (auto-detect BUY/SELL)
+        if not re.match(r"^[\d\s.,/!+-]+$", stripped):
+            return None, None
+        bang = "!" if "!" in stripped else ""
+        nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", stripped)]
+        if len(nums) < 2:
+            return None, None
+        action = "BUY" if nums[1] < nums[0] else "SELL"
+
+    if len(nums) < 2:
+        return None, "⚠️ Format: <code>entry sl tp</code> (ex: <code>3770.22 3778.02 3753.42</code>)"
+
+    entry, sl = nums[0], nums[1]
+    risk = abs(entry - sl)
+    if risk < 0.1:
+        return None, "⚠️ Entry සහ SL අතර වෙනස ඉතා කුඩායි."
+
+    if action == "BUY" and sl >= entry:
+        return None, "⚠️ BUY එකකදී SL අගය Entry එකට වඩා අඩු විය යුතුයි."
+    if action == "SELL" and sl <= entry:
+        return None, "⚠️ SELL එකකදී SL අගය Entry එකට වඩා වැඩි විය යුතුයි."
+
+    tps = nums[2:5]
+    if not tps:
+        sign = 1 if action == "BUY" else -1
+        tps = [
+            entry + sign * risk * cfg["tp1_rr"],
+            entry + sign * risk * cfg["tp2_rr"],
+            entry + sign * risk * cfg["tp3_rr"],
+        ]
+    else:
+        for tp in tps:
+            if (action == "BUY" and tp <= entry) or (action == "SELL" and tp >= entry):
+                return None, f"⚠️ {action} එකකදී TP අගය වැරදියි ({tp:.2f})."
+
+    return {
+        "action": action,
+        "entry": entry,
+        "sl": sl,
+        "tps": tps,
+        "instant": (bang == "!")
+    }, None
+
+def _manual_help_text(cfg):
+    ch = cfg.get("free_channel_id") or "Not linked yet"
+    return (
+        "⚡ <b>MANUAL SIGNAL POSTER</b>\n"
+        "───────────────\n"
+        "<b>Auto BUY/SELL:</b> <code>3770.22 3778.02 3753.42</code>\n"
+        "<b>BUY:</b> <code>b 3780.5 3772 3806</code>\n"
+        "<b>SELL:</b> <code>s 3780.5 3788 3755</code>\n"
+        "<b>Multi-TP:</b> <code>b 3780 3772 3792 3800 3806</code>\n"
+        "<b>Instant Send:</b> <code>3770.22 3778.02 3753.42 !</code>\n"
+        "───────────────\n"
+        f"<b>Target Group:</b> <code>{ch}</code>\n"
+        "<i>Group Link කරන්න: Bot ව Channel එකේ Admin දාලා, ඒ Channel එකෙන් Message එකක් මෙතනට Forward කරන්න (හෝ /setchannel -100... දෙන්න).</i>"
+    )
+
+def telegram_command_listener(cfg):
+    """Background listener allowing instant manual Entry/SL/TP posting from personal chat."""
+    token = cfg.get("bot_token")
+    owner_id = str(cfg.get("personal_chat_id", "")).strip()
+    if not token or not owner_id:
+        return
+
+    offset = 0
+    pending_signals = {}
+    posted_trades = {}
+    seq = 0
+
+    def _next_id():
+        nonlocal seq
+        seq += 1
+        return str(seq)
+
+    def _post_and_controls(card_text, parsed):
+        target_ch = cfg.get("free_channel_id")
+        if not target_ch:
+            send_telegram(token, owner_id, "⚠️ මුලින්ම Free Channel එක Link කරන්න:\nBot ව Channel එකේ Admin කරලා ඒ Channel එකෙන් Post එකක් මෙතනට Forward කරන්න (හෝ <code>/setchannel -100...</code>).")
+            return False
+        res = send_telegram(token, target_ch, card_text)
+        if not res or not res.get("ok"):
+            err = (res or {}).get("description", "Permission denied")
+            send_telegram(token, owner_id, f"❌ Group එකට යවන්න බැරි වුණා: <code>{err}</code>\n(Bot ව Channel එකේ Admin කරලා 'Post Messages' Permission දෙන්න).")
+            return False
+
+        tid = _next_id()
+        posted_trades[tid] = parsed
+        kb = {"inline_keyboard": [
+            [
+                {"text": "✓ TP Hit", "callback_data": f"upd_tp_{tid}"},
+                {"text": "🛡 SL to BE", "callback_data": f"upd_be_{tid}"},
+                {"text": "✕ SL Hit", "callback_data": f"upd_sl_{tid}"}
+            ]
+        ]}
+        send_telegram(token, owner_id, f"✅ <b>Free Group එකට Post කළා!</b>\n<i>Trade #{tid} — පසුව Update යවන්න:</i>", reply_markup=kb)
+        return True
+
+    while True:
+        try:
+            r = requests.get(
+                f"https://api.telegram.org/bot{token}/getUpdates",
+                params={
+                    "offset": offset,
+                    "timeout": 25,
+                    "allowed_updates": json.dumps(["message", "callback_query", "my_chat_member"])
+                },
+                timeout=35
+            )
+            data = r.json() if r.status_code == 200 else {}
+            for upd in data.get("result", []):
+                offset = upd["update_id"] + 1
+
+                # 1. Auto-link when bot is made admin in a channel/group by owner
+                mcm = upd.get("my_chat_member")
+                if mcm and str(mcm.get("from", {}).get("id", "")) == owner_id:
+                    new_status = mcm.get("new_chat_member", {}).get("status")
+                    chat_obj = mcm.get("chat", {})
+                    if new_status == "administrator" and chat_obj.get("type") in ("channel", "supergroup", "group"):
+                        cfg["free_channel_id"] = str(chat_obj["id"])
+                        save_config(cfg)
+                        title = chat_obj.get("title", "Channel")
+                        send_telegram(token, owner_id, f"✅ <b>Group Linked!</b>\n<code>{title}</code> (<code>{cfg['free_channel_id']}</code>)\n\nදැන් <code>b entry sl tp</code> හෝ <code>s entry sl tp</code> ගහලා Send කරන්න!")
+                    continue
+
+                # 2. Inline button callbacks
+                cb = upd.get("callback_query")
+                if cb:
+                    cb_from = str(cb.get("from", {}).get("id", ""))
+                    cb_data = cb.get("data", "")
+                    cb_id = cb.get("id")
+                    msg_obj = cb.get("message", {})
+                    if cb_from != owner_id:
+                        _tg_api(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Unauthorized"})
+                        continue
+
+                    _tg_api(token, "answerCallbackQuery", {"callback_query_id": cb_id})
+                    if cb_data.startswith("ms_send_"):
+                        pid = cb_data.replace("ms_send_", "")
+                        item = pending_signals.pop(pid, None)
+                        if not item:
+                            _tg_api(token, "editMessageText", {"chat_id": owner_id, "message_id": msg_obj.get("message_id"), "text": "⏱ Expired."})
+                        else:
+                            if _post_and_controls(item["card"], item["parsed"]):
+                                _tg_api(token, "editMessageText", {"chat_id": owner_id, "message_id": msg_obj.get("message_id"), "text": item["card"] + "\n\n✅ <b>Sent to Group</b>", "parse_mode": "HTML"})
+                    elif cb_data.startswith("ms_cancel_"):
+                        pid = cb_data.replace("ms_cancel_", "")
+                        pending_signals.pop(pid, None)
+                        _tg_api(token, "editMessageText", {"chat_id": owner_id, "message_id": msg_obj.get("message_id"), "text": "❌ Cancelled."})
+                    elif cb_data.startswith("upd_"):
+                        parts = cb_data.split("_")
+                        kind, tid = parts[1], parts[2]
+                        tr = posted_trades.get(tid)
+                        target_ch = cfg.get("free_channel_id")
+                        if not tr or not target_ch:
+                            continue
+                        div = "───────────────\n"
+                        footer = "<i>SHENEX VIP</i>"
+                        if kind == "tp":
+                            tp_val = tr["tps"][-1]
+                            rr = round(abs(tp_val - tr["entry"]) / max(abs(tr["entry"] - tr["sl"]), 0.01), 1)
+                            txt = f"✓ <b>XAUUSD | TP HIT (+{rr}R)</b>\n{div}Target : <code>{tp_val:.2f}</code>\n{div}{footer}"
+                        elif kind == "be":
+                            txt = f"🛡 <b>XAUUSD | MOVE SL TO BE</b>\n{div}Entry  : <code>{tr['entry']:.2f}</code>\nAction : Secure Risk-Free\n{div}{footer}"
+                        else:
+                            txt = f"✕ <b>XAUUSD | SL HIT</b>\n{div}Exit   : <code>{tr['sl']:.2f}</code>\n{div}{footer}"
+                        send_telegram(token, target_ch, txt)
+                        send_telegram(token, owner_id, f"✅ Update sent to group:\n\n{txt}")
+                    continue
+
+                # 3. Direct messages from owner
+                msg = upd.get("message")
+                if not msg or str(msg.get("chat", {}).get("id", "")) != owner_id:
+                    continue
+
+                # Auto-link via forwarded channel post
+                fwd_chat = msg.get("forward_from_chat") or msg.get("forward_origin", {}).get("chat")
+                if fwd_chat and fwd_chat.get("type") in ("channel", "supergroup", "group"):
+                    cfg["free_channel_id"] = str(fwd_chat["id"])
+                    save_config(cfg)
+                    send_telegram(token, owner_id, f"✅ <b>Group Linked!</b>\n<code>{fwd_chat.get('title', 'Channel')}</code> (<code>{cfg['free_channel_id']}</code>)\n\nදැන් <code>b entry sl tp</code> හෝ <code>s entry sl tp</code> Send කරන්න!")
+                    continue
+
+                text = (msg.get("text") or "").strip()
+                if not text:
+                    continue
+
+                low = text.lower()
+                if low in ("/start", "/help", "help"):
+                    send_telegram(token, owner_id, _manual_help_text(cfg))
+                    continue
+
+                if low.startswith("/setchannel"):
+                    parts = text.split(maxsplit=1)
+                    if len(parts) < 2:
+                        send_telegram(token, owner_id, "⚠️ Format: <code>/setchannel -100xxxxxxxxxx</code> හෝ <code>/setchannel @channelname</code>")
+                    else:
+                        cfg["free_channel_id"] = parts[1].strip()
+                        save_config(cfg)
+                        send_telegram(token, owner_id, f"✅ Target Group saved: <code>{cfg['free_channel_id']}</code>")
+                    continue
+
+                parsed, err = parse_manual_command(text, cfg)
+                if err:
+                    send_telegram(token, owner_id, err)
+                elif parsed:
+                    card = build_manual_signal_card(parsed["action"], parsed["entry"], parsed["sl"], parsed["tps"], cfg)
+                    if parsed["instant"]:
+                        _post_and_controls(card, parsed)
+                    else:
+                        pid = _next_id()
+                        pending_signals[pid] = {"card": card, "parsed": parsed}
+                        kb = {"inline_keyboard": [[
+                            {"text": "✅ Send to Group", "callback_data": f"ms_send_{pid}"},
+                            {"text": "❌ Cancel", "callback_data": f"ms_cancel_{pid}"}
+                        ]]}
+                        send_telegram(token, owner_id, f"<b>PREVIEW:</b>\n\n{card}", reply_markup=kb)
+        except Exception as e:
+            print(f"[TG LISTENER WARN] {e}", flush=True)
+            time.sleep(5)
+
 def main():
     print("=" * 80)
     print("        SHENEX FLOW SCALPER PRO - VIP TRADING BOT (v4.0)        ")
@@ -491,13 +796,18 @@ def main():
     print(f"[CONFIG] Symbol: {cfg['symbol']} | Interval: {cfg['interval']}")
     print(f"[CONFIG] Targets: TP1={cfg['tp1_rr']}R | TP2={cfg['tp2_rr']}R | TP3={cfg['tp3_rr']}R | SL={cfg['sl_atr_mult']} ATR")
     print(f"[CONFIG] Session Hours: {cfg['session_start']} - {cfg['session_end']} (UTC+5:30)")
-    print(f"[TARGETS] VIP Channel: {channel_id} | Personal: {personal_id}")
+    print(f"[TARGETS] Auto-Alerts Personal: {personal_id} | Manual Post Group: {cfg.get('free_channel_id') or 'Not Linked'}")
+
+    # Start background Telegram listener for instant manual Entry/SL/TP commands
+    listener_thread = threading.Thread(target=telegram_command_listener, args=(cfg,), daemon=True)
+    listener_thread.start()
+    print("[ACTIVE] Telegram Manual Signal Listener started (send /help to bot).", flush=True)
 
     # Synchronize with recent history
     print("\n[SYNC] Synchronizing with live market bars...", flush=True)
     candles = []
     while not candles:
-        candles = fetch_candles(cfg["symbol"], cfg["interval"], limit=250)
+        candles = fetch_candles(cfg["symbol"], cfg["interval"], limit=600)
         if not candles:
             print("[ERROR] Cannot reach market data feed (check internet/DNS). Retrying in 10s...", flush=True)
             time.sleep(10)
@@ -509,7 +819,7 @@ def main():
     bar_index = 0
 
     # Backfill history to find wave state
-    for i in range(max(60, len(candles) - 100), len(candles) - 1):
+    for i in range(max(180, len(candles) - 100), len(candles) - 1):
         bar_index += 1
         sub_candles = candles[:i+1]
         sig_type, sig_data, _ = evaluate_market_bar(sub_candles, cfg)
@@ -539,7 +849,7 @@ def main():
 
     while True:
         try:
-            candles = fetch_candles(cfg["symbol"], cfg["interval"], limit=250)
+            candles = fetch_candles(cfg["symbol"], cfg["interval"], limit=600)
             if not candles or len(candles) < 60:
                 time.sleep(5)
                 continue
@@ -587,7 +897,6 @@ def main():
                     send_telegram(token, target_chats, build_trade_update_message("SL", t_sl, cfg))
                     print(f"[TRADE UPDATE] {side_lbl} SL Hit at {t_sl:.2f}.", flush=True)
                     active_trade = None
-                    last_signal_state = 0
 
             # -------------------------------------------------------------
             # 2. NEW BAR SIGNAL EVALUATION (Fires only on Bar Close)
@@ -608,7 +917,7 @@ def main():
                 cooldown_passed = (bar_index - last_signal_bar_idx >= cfg["cooldown_bars"])
 
                 if sig_type == "BUY":
-                    can_buy = (not cfg["single_wave_entry"] or last_signal_state != 1) and cooldown_passed and (active_trade is None)
+                    can_buy = (not cfg["single_wave_entry"] or last_signal_state != 1) and cooldown_passed
                     if can_buy:
                         last_signal_state = 1
                         last_signal_bar_idx = bar_index
@@ -627,7 +936,7 @@ def main():
                         print(f"\n>>> [SIGNAL FIRED] BUY @ {sig_data['entry']:.2f} | SL: {sig_data['sl']:.2f} | TP1: {sig_data['tp1']:.2f} | TP2: {sig_data['tp2']:.2f} | TP3: {sig_data['tp3']:.2f} <<<\n", flush=True)
 
                 elif sig_type == "SELL":
-                    can_sell = (not cfg["single_wave_entry"] or last_signal_state != -1) and cooldown_passed and (active_trade is None)
+                    can_sell = (not cfg["single_wave_entry"] or last_signal_state != -1) and cooldown_passed
                     if can_sell:
                         last_signal_state = -1
                         last_signal_bar_idx = bar_index
