@@ -24,11 +24,12 @@ import threading
 import requests
 
 CONFIG_FILE = "shenex_config.json"
+TRADES_FILE = "shenex_trades.json"
 
 DEFAULT_CONFIG = {
     "bot_token": "8731655819:AAHlaeqEdPerKFF3DikMN4mptdEnnbbIkCQ",
     "chat_id": "",
-    "free_channel_id": "",
+    "free_channel_id": "-1004444243332",
     "personal_chat_id": "7859791756",
     "symbol": "XAUUSD",
     "interval": "5m",
@@ -546,26 +547,247 @@ def build_manual_signal_card(action, entry, sl, tps, cfg):
         "<i>SHENEX VIP</i>"
     )
 
+QUICK_PANEL_KEYBOARD = {
+    "keyboard": [
+        [{"text": "🟢 BUY NOW"}, {"text": "🔴 SELL NOW"}],
+        [{"text": "📊 Weekly Recap"}, {"text": "ℹ️ Help / Formats"}]
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True
+}
+
+LIVE_MARKET_STATE = {"price": None, "atr14": 6.0}
+MANUAL_TRADES_LOCK = threading.Lock()
+MANUAL_ACTIVE_TRADES = {}
+
+def load_trades():
+    if os.path.exists(TRADES_FILE):
+        try:
+            with open(TRADES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception as e:
+            print(f"[WARN] Failed to read {TRADES_FILE}: {e}")
+    return {}
+
+def save_trades():
+    try:
+        with open(TRADES_FILE, "w", encoding="utf-8") as f:
+            json.dump(MANUAL_ACTIVE_TRADES, f, indent=2)
+    except Exception as e:
+        print(f"[ERROR] Could not save {TRADES_FILE}: {e}")
+
+def build_recap_card(period="week", target_channel=None, tz_offset_hours=5.5):
+    now_local = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=tz_offset_hours)
+    today_date = now_local.date()
+
+    if period == "today":
+        start_date = today_date
+        end_date = today_date
+        title = "DAILY RECAP"
+        period_lbl = today_date.strftime("%b %d, %Y")
+    elif period == "month":
+        start_date = today_date.replace(day=1)
+        end_date = today_date
+        title = "MONTHLY RECAP"
+        period_lbl = today_date.strftime("%B %Y")
+    elif period == "all":
+        start_date = datetime.date(2000, 1, 1)
+        end_date = today_date
+        title = "ALL-TIME RECAP"
+        period_lbl = "All Recorded"
+    else:
+        start_date = today_date - datetime.timedelta(days=today_date.weekday())
+        end_date = start_date + datetime.timedelta(days=6)
+        title = "WEEKLY RECAP"
+        period_lbl = f"{start_date.strftime('%b %d')} – {end_date.strftime('%b %d')}"
+
+    with MANUAL_TRADES_LOCK:
+        all_trades = list(MANUAL_ACTIVE_TRADES.values())
+
+    filtered = []
+    for t in all_trades:
+        if target_channel and t.get("target_ch") != target_channel:
+            continue
+        try:
+            d = datetime.date.fromisoformat(t.get("date", "1970-01-01"))
+        except Exception:
+            continue
+        if start_date <= d <= end_date:
+            filtered.append(t)
+
+    filtered.sort(key=lambda x: x.get("timestamp", 0))
+    total = len(filtered)
+    wins = sum(1 for t in filtered if t.get("status") == "TP")
+    losses = sum(1 for t in filtered if t.get("status") == "SL")
+    bes = sum(1 for t in filtered if t.get("status") == "BE")
+    opens = sum(1 for t in filtered if t.get("status", "OPEN") == "OPEN")
+    decided = wins + losses
+    win_rate = (wins / decided * 100.0) if decided > 0 else 0.0
+    net_r = sum(float(t.get("hit_rr", 0.0)) for t in filtered if t.get("status") in ("TP", "SL", "BE"))
+
+    lines = []
+    for t in filtered[-12:]:
+        st = t.get("status", "OPEN")
+        icon = "✓" if st == "TP" else ("✕" if st == "SL" else ("🛡" if st == "BE" else "⏳"))
+        try:
+            d_lbl = datetime.date.fromisoformat(t["date"]).strftime("%b %d")
+        except Exception:
+            d_lbl = ""
+        rr_val = float(t.get("hit_rr", 0.0))
+        rr_str = f"{rr_val:+.1f}R" if st != "OPEN" else "OPEN"
+        lines.append(f"• {icon} {d_lbl} · {t['action']} · <code>{rr_str}</code>")
+
+    log_block = ("\n" + "\n".join(lines) + "\n───────────────") if lines else ""
+    open_note = f" ({opens} Open)" if opens else ""
+    be_part = f"  |  BE : {bes}" if bes else ""
+
+    return (
+        f"◈ <b>XAUUSD | {title}</b>\n"
+        "───────────────\n"
+        f"Period : {period_lbl}\n"
+        "───────────────\n"
+        f"Trades : {total}{open_note}\n"
+        f"TP Hit : {wins}  |  SL Hit : {losses}{be_part}\n"
+        f"Win %  : <b>{win_rate:.1f}%</b>\n"
+        "───────────────\n"
+        f"Net    : <b>{net_r:+.1f}R</b>\n"
+        "───────────────"
+        f"{log_block}\n"
+        "<i>SHENEX VIP</i>"
+    )
+
+def format_manual_update(kind, tr, tp_idx=None):
+    div = "───────────────\n"
+    footer = "<i>SHENEX VIP</i>"
+    risk = max(abs(tr["entry"] - tr["sl"]), 0.01)
+    if kind == "tp":
+        tps = tr["tps"]
+        idx = (len(tps) - 1) if tp_idx is None else tp_idx
+        tp_val = tps[idx]
+        rr = round(abs(tp_val - tr["entry"]) / risk, 1)
+        if len(tps) == 1:
+            return f"✓ <b>XAUUSD | TP HIT (+{rr}R)</b>\n{div}Target : <code>{tp_val:.2f}</code>\n{div}{footer}"
+        if idx == 0:
+            return f"✓ <b>XAUUSD | TP 1 HIT (+{rr}R)</b>\n{div}Price  : <code>{tp_val:.2f}</code>\nAction : Move SL to BE (<code>{tr['entry']:.2f}</code>)\n{div}{footer}"
+        if idx < len(tps) - 1:
+            return f"✓ <b>XAUUSD | TP {idx+1} HIT (+{rr}R)</b>\n{div}Price  : <code>{tp_val:.2f}</code>\nAction : Trail SL to TP {idx}\n{div}{footer}"
+        return f"✓ <b>XAUUSD | TP {idx+1} FULL HIT (+{rr}R)</b>\n{div}Target : <code>{tp_val:.2f}</code>\n{div}{footer}"
+    if kind == "be":
+        return f"🛡 <b>XAUUSD | MOVE SL TO BE</b>\n{div}Entry  : <code>{tr['entry']:.2f}</code>\nAction : Secure Risk-Free\n{div}{footer}"
+    if kind == "be_hit":
+        return f"🛡 <b>XAUUSD | CLOSED AT BE (0.0R)</b>\n{div}Exit   : <code>{tr['entry']:.2f}</code>\n{div}{footer}"
+    return f"✕ <b>XAUUSD | SL HIT</b>\n{div}Exit   : <code>{tr['sl']:.2f}</code>\n{div}{footer}"
+
+def _get_live_entry_and_atr():
+    spot = fetch_spot_gold_price()
+    price = spot if spot is not None else LIVE_MARKET_STATE.get("price")
+    atr = LIVE_MARKET_STATE.get("atr14") or 6.0
+    if price is None:
+        c = fetch_candles("XAUUSD", "5m", limit=60)
+        if c:
+            price = c[-1]["close"]
+            atrs = calc_atr([x["high"] for x in c], [x["low"] for x in c], [x["close"] for x in c], 14)
+            atr = atrs[-1] if atrs else atr
+    return price, atr
+
 def parse_manual_command(text, cfg):
-    """Parse manual signal like 'b 3780.5 3772 3806' or bare numbers '3770.229 3778.021 3753.426'."""
+    """
+    Supports ultra-fast shortcuts:
+      - '🟢 BUY NOW' / 'b' / 's'           -> Live Entry + ATR SL + 1:3 TPs
+      - 'b 8' / 's 8'                      -> Live Entry + 8pt SL + 1:3 TPs
+      - 'b 8 24' / 's 8 24'                -> Live Entry + 8pt SL + 24pt TP
+      - 'b 3779' / 's 3795'                -> Live Entry + exact SL + 1:3 TPs
+      - '3779.13 3789.52 3809.40'          -> Exact Entry/SL/TP (any order!)
+    """
     stripped = text.strip()
-    m = re.match(r"^[!/]?(b|buy|s|sell)(!?)\s+(.+)$", stripped, re.IGNORECASE)
+    upper = stripped.upper()
+
+    # 0. Quick 1-Tap Keyboard Buttons
+    if "BUY NOW" in upper:
+        stripped = "b"
+    elif "SELL NOW" in upper:
+        stripped = "s"
+
+    m = re.match(r"^[!/]?(b|buy|s|sell)(!?)(?:\s+(.*))?$", stripped, re.IGNORECASE)
     if m:
-        side_tok, bang, rest = m.group(1).lower(), m.group(2), m.group(3)
+        side_tok, bang, rest = m.group(1).lower(), m.group(2), (m.group(3) or "").strip()
         action = "BUY" if side_tok.startswith("b") else "SELL"
         nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", rest)]
     else:
-        # Also allow bare numbers like: "3770.229 3778.021 3753.426" (auto-detect BUY/SELL)
         if not re.match(r"^[\d\s.,/!+-]+$", stripped):
             return None, None
         bang = "!" if "!" in stripped else ""
         nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", stripped)]
         if len(nums) < 2:
             return None, None
-        action = "BUY" if nums[1] < nums[0] else "SELL"
+        action = None  # auto-detect below
 
-    if len(nums) < 2:
-        return None, "⚠️ Format: <code>entry sl tp</code> (ex: <code>3770.22 3778.02 3753.42</code>)"
+    # Case A: 0 numbers -> Live Entry + 1.5*ATR SL + 1.5R/2R/3R TPs
+    if len(nums) == 0:
+        live_px, live_atr = _get_live_entry_and_atr()
+        if live_px is None:
+            return None, "⚠️ Live XAUUSD මිල ගන්න බැරි වුණා. මොහොතකින් නැවත උත්සාහ කරන්න."
+        sl_dist = max(live_atr * cfg.get("sl_atr_mult", 1.5), 2.0)
+        entry = live_px
+        sl = (entry - sl_dist) if action == "BUY" else (entry + sl_dist)
+        sign = 1 if action == "BUY" else -1
+        tps = [
+            entry + sign * sl_dist * cfg["tp1_rr"],
+            entry + sign * sl_dist * cfg["tp2_rr"],
+            entry + sign * sl_dist * cfg["tp3_rr"],
+        ]
+        return {"action": action, "entry": entry, "sl": sl, "tps": tps, "instant": (bang == "!")}, None
+
+    # Case B: 1 number -> either SL points (<200) or SL price (>=200) with Live Entry
+    if len(nums) == 1:
+        live_px, _ = _get_live_entry_and_atr()
+        if live_px is None:
+            return None, "⚠️ Live XAUUSD මිල ගන්න බැරි වුණා."
+        val = nums[0]
+        entry = live_px
+        if val < 200.0:
+            sl = (entry - val) if action == "BUY" else (entry + val)
+        else:
+            sl = val
+        nums = [entry, sl]
+
+    # Case C: 2 small numbers (<200) -> SL points & TP points with Live Entry (e.g. 'b 8 24')
+    if len(nums) == 2 and nums[0] < 200.0 and nums[1] < 500.0:
+        live_px, _ = _get_live_entry_and_atr()
+        if live_px is None:
+            return None, "⚠️ Live XAUUSD මිල ගන්න බැරි වුණා."
+        sl_pts, tp_pts = nums[0], nums[1]
+        entry = live_px
+        sign = 1 if action == "BUY" else -1
+        nums = [entry, entry - sign * sl_pts, entry + sign * tp_pts]
+
+    # Handle 2 Gold prices when user typed SL & TP around live price (e.g. 'b 3779 3809')
+    if len(nums) == 2 and action is not None and nums[0] >= 200.0 and nums[1] >= 200.0:
+        live_px, _ = _get_live_entry_and_atr()
+        if live_px is not None:
+            if action == "BUY" and nums[0] < live_px < nums[1]:
+                nums = [live_px, nums[0], nums[1]]
+            elif action == "SELL" and nums[1] < live_px < nums[0]:
+                nums = [live_px, nums[0], nums[1]]
+
+    # Handle 3 numbers ordered as (SL, Entry, TP) e.g. 3779.13 3789.52 3809.40
+    if len(nums) == 3:
+        a, b, c = nums
+        if (a < b < c) or (a > b > c):
+            if action == "BUY" and a < b < c:
+                nums = [b, a, c]
+            elif action == "SELL" and a > b > c:
+                nums = [b, a, c]
+            elif action is None:
+                if abs(b - a) <= abs(c - b):
+                    nums = [b, a, c]
+                else:
+                    nums = [b, c, a]
+
+    if action is None:
+        action = "BUY" if nums[1] < nums[0] else "SELL"
 
     entry, sl = nums[0], nums[1]
     risk = abs(entry - sl)
@@ -601,16 +823,18 @@ def parse_manual_command(text, cfg):
 def _manual_help_text(cfg):
     ch = cfg.get("free_channel_id") or "Not linked yet"
     return (
-        "⚡ <b>MANUAL SIGNAL POSTER</b>\n"
+        "⚡ <b>1-TAP MANUAL SIGNAL POSTER</b>\n"
         "───────────────\n"
-        "<b>Auto BUY/SELL:</b> <code>3770.22 3778.02 3753.42</code>\n"
-        "<b>BUY:</b> <code>b 3780.5 3772 3806</code>\n"
-        "<b>SELL:</b> <code>s 3780.5 3788 3755</code>\n"
-        "<b>Multi-TP:</b> <code>b 3780 3772 3792 3800 3806</code>\n"
-        "<b>Instant Send:</b> <code>3770.22 3778.02 3753.42 !</code>\n"
+        "<b>1-Tap Button:</b> 🟢 BUY NOW / 🔴 SELL NOW\n"
+        "<b>Live + ATR SL:</b> <code>b</code> හෝ <code>s</code>\n"
+        "<b>Live + SL Points:</b> <code>b 8</code> (හෝ <code>b 8 24</code>)\n"
+        "<b>Live + Exact SL:</b> <code>b 3779</code>\n"
+        "<b>Full Custom:</b> <code>3789.5 3779.1 3809.4</code>\n"
         "───────────────\n"
-        f"<b>Target Group:</b> <code>{ch}</code>\n"
-        "<i>Group Link කරන්න: Bot ව Channel එකේ Admin දාලා, ඒ Channel එකෙන් Message එකක් මෙතනට Forward කරන්න (හෝ /setchannel -100... දෙන්න).</i>"
+        "<b>📊 Recap & Proof:</b>\n"
+        "<code>/today</code> · <code>/week</code> · <code>/month</code> · <code>/history</code>\n"
+        "───────────────\n"
+        f"<b>Target Group:</b> <code>{ch}</code>"
     )
 
 def telegram_command_listener(cfg):
@@ -620,10 +844,14 @@ def telegram_command_listener(cfg):
     if not token or not owner_id:
         return
 
+    with MANUAL_TRADES_LOCK:
+        MANUAL_ACTIVE_TRADES.update(load_trades())
+        existing_ids = [int(k) for k in MANUAL_ACTIVE_TRADES.keys() if str(k).isdigit()]
+        seq = max(existing_ids) if existing_ids else 0
+
     offset = 0
     pending_signals = {}
     posted_trades = {}
-    seq = 0
 
     def _next_id():
         nonlocal seq
@@ -633,7 +861,7 @@ def telegram_command_listener(cfg):
     def _post_and_controls(card_text, parsed):
         target_ch = cfg.get("free_channel_id")
         if not target_ch:
-            send_telegram(token, owner_id, "⚠️ මුලින්ම Free Channel එක Link කරන්න:\nBot ව Channel එකේ Admin කරලා ඒ Channel එකෙන් Post එකක් මෙතනට Forward කරන්න (හෝ <code>/setchannel -100...</code>).")
+            send_telegram(token, owner_id, "⚠️ මුලින්ම Channel එක Link කරන්න:\nBot ව Channel එකේ Admin කරලා ඒ Channel එකෙන් Post එකක් මෙතනට Forward කරන්න (හෝ <code>/setchannel @shenexfxfree</code>).")
             return False
         res = send_telegram(token, target_ch, card_text)
         if not res or not res.get("ok"):
@@ -643,6 +871,24 @@ def telegram_command_listener(cfg):
 
         tid = _next_id()
         posted_trades[tid] = parsed
+        now_local = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=cfg.get("session_tz_offset_hours", 5.5))
+        with MANUAL_TRADES_LOCK:
+            MANUAL_ACTIVE_TRADES[tid] = {
+                "id": tid,
+                "timestamp": int(time.time()),
+                "date": now_local.strftime("%Y-%m-%d"),
+                "action": parsed["action"],
+                "entry": parsed["entry"],
+                "sl": parsed["sl"],
+                "tps": list(parsed["tps"]),
+                "tp_hits": [False] * len(parsed["tps"]),
+                "target_ch": target_ch,
+                "created_bar_time": LIVE_MARKET_STATE.get("bar_time"),
+                "status": "OPEN",
+                "hit_rr": 0.0,
+                "closed": False
+            }
+            save_trades()
         kb = {"inline_keyboard": [
             [
                 {"text": "✓ TP Hit", "callback_data": f"upd_tp_{tid}"},
@@ -650,7 +896,7 @@ def telegram_command_listener(cfg):
                 {"text": "✕ SL Hit", "callback_data": f"upd_sl_{tid}"}
             ]
         ]}
-        send_telegram(token, owner_id, f"✅ <b>Free Group එකට Post කළා!</b>\n<i>Trade #{tid} — පසුව Update යවන්න:</i>", reply_markup=kb)
+        send_telegram(token, owner_id, f"✅ <b>VIP Channel එකට Post කළා!</b>\n<i>Trade #{tid} — Live Auto SL/TP Tracking Active 🎯</i>", reply_markup=kb)
         return True
 
     while True:
@@ -707,22 +953,42 @@ def telegram_command_listener(cfg):
                     elif cb_data.startswith("upd_"):
                         parts = cb_data.split("_")
                         kind, tid = parts[1], parts[2]
-                        tr = posted_trades.get(tid)
-                        target_ch = cfg.get("free_channel_id")
-                        if not tr or not target_ch:
-                            continue
-                        div = "───────────────\n"
-                        footer = "<i>SHENEX VIP</i>"
-                        if kind == "tp":
-                            tp_val = tr["tps"][-1]
-                            rr = round(abs(tp_val - tr["entry"]) / max(abs(tr["entry"] - tr["sl"]), 0.01), 1)
-                            txt = f"✓ <b>XAUUSD | TP HIT (+{rr}R)</b>\n{div}Target : <code>{tp_val:.2f}</code>\n{div}{footer}"
-                        elif kind == "be":
-                            txt = f"🛡 <b>XAUUSD | MOVE SL TO BE</b>\n{div}Entry  : <code>{tr['entry']:.2f}</code>\nAction : Secure Risk-Free\n{div}{footer}"
-                        else:
-                            txt = f"✕ <b>XAUUSD | SL HIT</b>\n{div}Exit   : <code>{tr['sl']:.2f}</code>\n{div}{footer}"
+                        with MANUAL_TRADES_LOCK:
+                            tr = MANUAL_ACTIVE_TRADES.get(tid) or posted_trades.get(tid)
+                            target_ch = (tr.get("target_ch") if tr else None) or cfg.get("free_channel_id")
+                            if not tr or not target_ch:
+                                continue
+                            txt = format_manual_update(kind, tr)
+                            if kind == "be":
+                                tr["sl"] = tr["entry"]
+                                tr["status"] = "BE"
+                                tr["hit_rr"] = 0.0
+                            elif kind == "tp":
+                                risk = max(abs(tr["entry"] - tr["sl"]), 0.01)
+                                tr["status"] = "TP"
+                                tr["hit_rr"] = round(abs(tr["tps"][-1] - tr["entry"]) / risk, 1)
+                                tr["closed"] = True
+                            else:
+                                tr["status"] = "SL" if tr.get("status") != "BE" else "BE"
+                                tr["hit_rr"] = 0.0 if tr["status"] == "BE" else -1.0
+                                tr["closed"] = True
+                            save_trades()
                         send_telegram(token, target_ch, txt)
                         send_telegram(token, owner_id, f"✅ Update sent to group:\n\n{txt}")
+                    elif cb_data.startswith("rcp_post_"):
+                        period = cb_data.replace("rcp_post_", "")
+                        recap_txt = build_recap_card(period, cfg.get("free_channel_id"), cfg.get("session_tz_offset_hours", 5.5))
+                        target_ch = cfg.get("free_channel_id")
+                        if target_ch:
+                            send_telegram(token, target_ch, recap_txt)
+                            _tg_api(token, "editMessageText", {"chat_id": owner_id, "message_id": msg_obj.get("message_id"), "text": recap_txt + "\n\n✅ <b>Posted to Channel</b>", "parse_mode": "HTML"})
+                    elif cb_data == "rcp_close":
+                        _tg_api(token, "editMessageText", {"chat_id": owner_id, "message_id": msg_obj.get("message_id"), "text": "✓ Closed."})
+                    elif cb_data == "rst_confirm":
+                        with MANUAL_TRADES_LOCK:
+                            MANUAL_ACTIVE_TRADES.clear()
+                            save_trades()
+                        _tg_api(token, "editMessageText", {"chat_id": owner_id, "message_id": msg_obj.get("message_id"), "text": "🗑 All trade history cleared."})
                     continue
 
                 # 3. Direct messages from owner
@@ -743,8 +1009,78 @@ def telegram_command_listener(cfg):
                     continue
 
                 low = text.lower()
-                if low in ("/start", "/help", "help"):
-                    send_telegram(token, owner_id, _manual_help_text(cfg))
+                if low in ("/start", "/help", "/panel", "help") or "help / formats" in low:
+                    send_telegram(token, owner_id, _manual_help_text(cfg), reply_markup=QUICK_PANEL_KEYBOARD)
+                    continue
+
+                if low in ("/week", "/recap", "/stats") or "weekly recap" in low:
+                    recap_txt = build_recap_card("week", cfg.get("free_channel_id"), cfg.get("session_tz_offset_hours", 5.5))
+                    kb = {"inline_keyboard": [[
+                        {"text": "✅ Post Recap to Channel", "callback_data": "rcp_post_week"},
+                        {"text": "❌ Close", "callback_data": "rcp_close"}
+                    ]]}
+                    send_telegram(token, owner_id, recap_txt, reply_markup=kb)
+                    continue
+
+                if low in ("/today", "/month", "/all"):
+                    per = low.lstrip("/")
+                    recap_txt = build_recap_card(per, cfg.get("free_channel_id"), cfg.get("session_tz_offset_hours", 5.5))
+                    kb = {"inline_keyboard": [[
+                        {"text": "✅ Post Recap to Channel", "callback_data": f"rcp_post_{per}"},
+                        {"text": "❌ Close", "callback_data": "rcp_close"}
+                    ]]}
+                    send_telegram(token, owner_id, recap_txt, reply_markup=kb)
+                    continue
+
+                if low == "/history":
+                    with MANUAL_TRADES_LOCK:
+                        items = sorted(MANUAL_ACTIVE_TRADES.values(), key=lambda x: x.get("timestamp", 0))[-15:]
+                    if not items:
+                        send_telegram(token, owner_id, "📭 තවම Trade History එකක් නැහැ.")
+                    else:
+                        rows = []
+                        for t in items:
+                            st = t.get("status", "OPEN")
+                            rr = f"{t.get('hit_rr', 0.0):+.1f}R" if st != "OPEN" else "OPEN"
+                            rows.append(f"#{t['id']} · {t.get('date','')} · <b>{t['action']}</b> @ <code>{t['entry']:.2f}</code> | SL <code>{t['sl']:.2f}</code> → <b>{st}</b> (<code>{rr}</code>)")
+                        send_telegram(token, owner_id, "📋 <b>RECENT TRADES (Last 15)</b>\n───────────────\n" + "\n".join(rows))
+                    continue
+
+                if low == "/resetstats":
+                    kb = {"inline_keyboard": [[
+                        {"text": "🗑 Confirm Clear History", "callback_data": "rst_confirm"},
+                        {"text": "❌ Cancel", "callback_data": "rcp_close"}
+                    ]]}
+                    send_telegram(token, owner_id, "⚠️ සියලුම Trade History මකා දමන්නද?", reply_markup=kb)
+                    continue
+
+                if low in ("sl", "sl hit", "tp", "tp hit", "be", "move to be", "sl to be"):
+                    kind = "sl" if "sl" in low and "be" not in low else ("be" if "be" in low else "tp")
+                    with MANUAL_TRADES_LOCK:
+                        open_list = [t for t in MANUAL_ACTIVE_TRADES.values() if not t.get("closed")]
+                        tr = open_list[-1] if open_list else (list(MANUAL_ACTIVE_TRADES.values())[-1] if MANUAL_ACTIVE_TRADES else None)
+                        if not tr:
+                            send_telegram(token, owner_id, "⚠️ දැනට Active Manual Trade එකක් නැහැ.")
+                            continue
+                        txt = format_manual_update(kind, tr)
+                        target_ch = tr.get("target_ch") or cfg.get("free_channel_id")
+                        if kind == "be":
+                            tr["sl"] = tr["entry"]
+                            tr["status"] = "BE"
+                            tr["hit_rr"] = 0.0
+                        elif kind == "tp":
+                            risk = max(abs(tr["entry"] - tr["sl"]), 0.01)
+                            tr["status"] = "TP"
+                            tr["hit_rr"] = round(abs(tr["tps"][-1] - tr["entry"]) / risk, 1)
+                            tr["closed"] = True
+                        else:
+                            tr["status"] = "SL" if tr.get("status") != "BE" else "BE"
+                            tr["hit_rr"] = 0.0 if tr["status"] == "BE" else -1.0
+                            tr["closed"] = True
+                        save_trades()
+                    if target_ch:
+                        send_telegram(token, target_ch, txt)
+                        send_telegram(token, owner_id, f"✅ Update sent to group:\n\n{txt}")
                     continue
 
                 if low.startswith("/setchannel"):
@@ -842,7 +1178,7 @@ def main():
         "───────────────\n"
         "<i>SHENEX VIP</i>"
     )
-    send_telegram(token, target_chats, startup_msg)
+    send_telegram(token, target_chats, startup_msg, reply_markup=QUICK_PANEL_KEYBOARD)
     print("\n[ACTIVE] Live scanner monitoring market 24/7. Press Ctrl+C to stop.\n", flush=True)
 
     last_closed_time = 0
@@ -858,6 +1194,12 @@ def main():
             last_finished_candle = candles[-2]
             current_closed_time = last_finished_candle["time"]
             live_price = current_candle["close"]
+            LIVE_MARKET_STATE["price"] = live_price
+            LIVE_MARKET_STATE["bar_time"] = current_candle["time"]
+            if len(candles) >= 20:
+                atrs = calc_atr([x["high"] for x in candles[-40:]], [x["low"] for x in candles[-40:]], [x["close"] for x in candles[-40:]], 14)
+                if atrs:
+                    LIVE_MARKET_STATE["atr14"] = atrs[-1]
 
             # -------------------------------------------------------------
             # 1. LIVE TRADE MANAGEMENT (TP1, TP2, TP3, SL TRACKING)
@@ -897,6 +1239,48 @@ def main():
                     send_telegram(token, target_chats, build_trade_update_message("SL", t_sl, cfg))
                     print(f"[TRADE UPDATE] {side_lbl} SL Hit at {t_sl:.2f}.", flush=True)
                     active_trade = None
+
+            # -------------------------------------------------------------
+            # 1B. MANUAL TRADES AUTO SL / TP TRACKING
+            # -------------------------------------------------------------
+            with MANUAL_TRADES_LOCK:
+                open_manuals = [t for t in MANUAL_ACTIVE_TRADES.values() if not t.get("closed")]
+            for mtr in open_manuals:
+                is_m_buy = (mtr["action"] == "BUY")
+                same_entry_bar = (current_candle["time"] == mtr.get("created_bar_time"))
+                m_high = live_price if same_entry_bar else max(current_candle["high"], live_price)
+                m_low  = live_price if same_entry_bar else min(current_candle["low"], live_price)
+                ch_list = [c for c in {mtr.get("target_ch"), personal_id} if c]
+
+                hit_m_sl = (m_low <= mtr["sl"]) if is_m_buy else (m_high >= mtr["sl"])
+                if hit_m_sl:
+                    with MANUAL_TRADES_LOCK:
+                        if not mtr.get("closed"):
+                            mtr["closed"] = True
+                            was_be = (mtr.get("status") == "BE")
+                            if not was_be:
+                                mtr["status"] = "SL"
+                                mtr["hit_rr"] = -1.0
+                            save_trades()
+                            sl_txt = format_manual_update("be_hit" if was_be else "sl", mtr)
+                            send_telegram(token, ch_list, sl_txt)
+                            print(f"[MANUAL TRADE #{mtr['id']}] {'BE' if was_be else 'SL'} Hit at {mtr['sl']:.2f}", flush=True)
+                    continue
+
+                for idx, tp_val in enumerate(mtr["tps"]):
+                    hit_tp_i = (m_high >= tp_val) if is_m_buy else (m_low <= tp_val)
+                    if hit_tp_i and not mtr["tp_hits"][idx]:
+                        with MANUAL_TRADES_LOCK:
+                            mtr["tp_hits"][idx] = True
+                            risk = max(abs(mtr["entry"] - mtr["sl"]), 0.01)
+                            mtr["status"] = "TP"
+                            mtr["hit_rr"] = round(abs(tp_val - mtr["entry"]) / risk, 1)
+                            if idx == len(mtr["tps"]) - 1:
+                                mtr["closed"] = True
+                            save_trades()
+                            tp_txt = format_manual_update("tp", mtr, tp_idx=idx)
+                            send_telegram(token, ch_list, tp_txt)
+                            print(f"[MANUAL TRADE #{mtr['id']}] TP{idx+1} Hit at {tp_val:.2f}", flush=True)
 
             # -------------------------------------------------------------
             # 2. NEW BAR SIGNAL EVALUATION (Fires only on Bar Close)
