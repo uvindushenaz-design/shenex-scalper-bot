@@ -29,7 +29,8 @@ TRADES_FILE = "shenex_trades.json"
 DEFAULT_CONFIG = {
     "bot_token": "8731655819:AAHlaeqEdPerKFF3DikMN4mptdEnnbbIkCQ",
     "chat_id": "",
-    "free_channel_id": "-1004444243332",
+    "free_channel_id": "-1003720028455",
+    "vip_channel_id": "-1004444243332",
     "personal_chat_id": "7859791756",
     "symbol": "XAUUSD",
     "interval": "5m",
@@ -520,12 +521,21 @@ def _tg_api(token, method, payload, timeout=10):
     except Exception:
         return {}
 
+def _channel_meta(ch_id, cfg):
+    s = str(ch_id or "").strip()
+    if s in ("-1003720028455", "@shenexfxfree"):
+        return "FREE (@shenexfxfree)", "SHENEX FX · @shenexfxfree"
+    if s == str(cfg.get("vip_channel_id", "-1004444243332")):
+        return "VIP", "SHENEX VIP"
+    return (s or "Channel"), "SHENEX FX"
+
 def build_manual_signal_card(action, entry, sl, tps, cfg):
     tf = cfg.get("interval", "5m").upper()
     is_buy = (action == "BUY")
     arrow = "▲" if is_buy else "▼"
     dot = "🟢" if is_buy else "🔴"
     risk = max(abs(entry - sl), 0.01)
+    _, footer = _channel_meta(cfg.get("free_channel_id"), cfg)
 
     tp_lines = []
     if len(tps) == 1:
@@ -544,7 +554,7 @@ def build_manual_signal_card(action, entry, sl, tps, cfg):
         "───────────────\n"
         + "\n".join(tp_lines) + "\n"
         "───────────────\n"
-        "<i>SHENEX VIP</i>"
+        f"<i>{footer}</i>"
     )
 
 QUICK_PANEL_KEYBOARD = {
@@ -578,7 +588,7 @@ def save_trades():
     except Exception as e:
         print(f"[ERROR] Could not save {TRADES_FILE}: {e}")
 
-def build_recap_card(period="week", target_channel=None, tz_offset_hours=5.5):
+def build_recap_card(period="week", target_channel=None, tz_offset_hours=5.5, cfg=None):
     now_local = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=tz_offset_hours)
     today_date = now_local.date()
 
@@ -642,6 +652,7 @@ def build_recap_card(period="week", target_channel=None, tz_offset_hours=5.5):
     log_block = ("\n" + "\n".join(lines) + "\n───────────────") if lines else ""
     open_note = f" ({opens} Open)" if opens else ""
     be_part = f"  |  BE : {bes}" if bes else ""
+    _, footer = _channel_meta(target_channel, cfg or {})
 
     return (
         f"◈ <b>XAUUSD | {title}</b>\n"
@@ -655,12 +666,13 @@ def build_recap_card(period="week", target_channel=None, tz_offset_hours=5.5):
         f"Net    : <b>{net_r:+.1f}R</b>\n"
         "───────────────"
         f"{log_block}\n"
-        "<i>SHENEX VIP</i>"
+        f"<i>{footer}</i>"
     )
 
-def format_manual_update(kind, tr, tp_idx=None):
+def format_manual_update(kind, tr, tp_idx=None, cfg=None):
     div = "───────────────\n"
-    footer = "<i>SHENEX VIP</i>"
+    _, footer = _channel_meta(tr.get("target_ch") if isinstance(tr, dict) else None, cfg or {})
+    footer = f"<i>{footer}</i>"
     risk = max(abs(tr["entry"] - tr["sl"]), 0.01)
     if kind == "tp":
         tps = tr["tps"]
@@ -822,6 +834,7 @@ def parse_manual_command(text, cfg):
 
 def _manual_help_text(cfg):
     ch = cfg.get("free_channel_id") or "Not linked yet"
+    ch_lbl, _ = _channel_meta(ch, cfg)
     return (
         "⚡ <b>1-TAP MANUAL SIGNAL POSTER</b>\n"
         "───────────────\n"
@@ -831,11 +844,27 @@ def _manual_help_text(cfg):
         "<b>Live + Exact SL:</b> <code>b 3779</code>\n"
         "<b>Full Custom:</b> <code>3789.5 3779.1 3809.4</code>\n"
         "───────────────\n"
+        "<b>🔄 Channel Switch:</b>\n"
+        "<code>/free</code> (Free @shenexfxfree) · <code>/vip</code> (VIP)\n"
         "<b>📊 Recap & Proof:</b>\n"
         "<code>/today</code> · <code>/week</code> · <code>/month</code> · <code>/history</code>\n"
+        "<code>/log buy entry sl tp tp</code> (පරණ trades දාන්න)\n"
         "───────────────\n"
-        f"<b>Target Group:</b> <code>{ch}</code>"
+        f"<b>Active Target:</b> <code>{ch_lbl}</code>"
     )
+
+def resolve_channel_id(raw_ch, token=None, cfg=None):
+    """Resolve channel aliases ('free', 'vip', '@username') into numeric Telegram chat IDs."""
+    s = str(raw_ch or "").strip()
+    if s.lower() in ("@shenexfxfree", "shenexfxfree", "free"):
+        return "-1003720028455"
+    if s.lower() == "vip":
+        return str((cfg or {}).get("vip_channel_id", "-1004444243332"))
+    if s.startswith("@") and token:
+        res = _tg_api(token, "getChat", {"chat_id": s})
+        if res.get("ok") and res.get("result", {}).get("id"):
+            return str(res["result"]["id"])
+    return s
 
 def telegram_command_listener(cfg):
     """Background listener allowing instant manual Entry/SL/TP posting from personal chat."""
@@ -896,8 +925,54 @@ def telegram_command_listener(cfg):
                 {"text": "✕ SL Hit", "callback_data": f"upd_sl_{tid}"}
             ]
         ]}
-        send_telegram(token, owner_id, f"✅ <b>VIP Channel එකට Post කළා!</b>\n<i>Trade #{tid} — Live Auto SL/TP Tracking Active 🎯</i>", reply_markup=kb)
+        ch_lbl, _ = _channel_meta(target_ch, cfg)
+        send_telegram(token, owner_id, f"✅ <b>{ch_lbl} එකට Post කළා!</b>\n<i>Trade #{tid} — Live Auto SL/TP Tracking Active 🎯</i>", reply_markup=kb)
         return True
+
+    def _track_channel_post(cp):
+        """Auto-track signal cards manually pasted/forwarded by owner into Free Channel."""
+        cp_chat = cp.get("chat", {})
+        cp_cid = str(cp_chat.get("id", ""))
+        cp_user = str(cp_chat.get("username", "")).lower()
+        free_cid = "-1003720028455"
+        if cp_cid != free_cid and cp_user != "shenexfxfree":
+            return
+        txt = cp.get("text") or ""
+        if "XAUUSD" not in txt or "Entry" not in txt or "SL" not in txt:
+            return
+        m_act = re.search(r"XAUUSD\s*\|\s*(BUY|SELL)", txt, re.IGNORECASE)
+        m_ent = re.search(r"Entry\s*:\s*(\d+(?:\.\d+)?)", txt)
+        m_sl  = re.search(r"SL\s*:\s*(\d+(?:\.\d+)?)", txt)
+        tps_m = re.findall(r"TP(?:\s*\d+)?\s*:\s*(\d+(?:\.\d+)?)", txt)
+        if not (m_act and m_ent and m_sl and tps_m):
+            return
+        action = m_act.group(1).upper()
+        entry, sl = float(m_ent.group(1)), float(m_sl.group(1))
+        tps = [float(x) for x in tps_m[:3]]
+        now_ts = int(time.time())
+        with MANUAL_TRADES_LOCK:
+            for existing in MANUAL_ACTIVE_TRADES.values():
+                if existing.get("target_ch") == free_cid and abs(existing.get("entry", 0) - entry) < 0.05 and abs(now_ts - existing.get("timestamp", 0)) < 30:
+                    return  # Already logged by bot itself
+            tid = _next_id()
+            now_local = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=cfg.get("session_tz_offset_hours", 5.5))
+            MANUAL_ACTIVE_TRADES[tid] = {
+                "id": tid,
+                "timestamp": now_ts,
+                "date": now_local.strftime("%Y-%m-%d"),
+                "action": action,
+                "entry": entry,
+                "sl": sl,
+                "tps": tps,
+                "tp_hits": [False] * len(tps),
+                "target_ch": free_cid,
+                "created_bar_time": LIVE_MARKET_STATE.get("bar_time"),
+                "status": "OPEN",
+                "hit_rr": 0.0,
+                "closed": False
+            }
+            save_trades()
+        send_telegram(token, owner_id, f"📌 <b>Free Channel Post Auto-Tracked!</b>\nTrade #{tid} · {action} @ <code>{entry:.2f}</code>")
 
     while True:
         try:
@@ -906,13 +981,17 @@ def telegram_command_listener(cfg):
                 params={
                     "offset": offset,
                     "timeout": 25,
-                    "allowed_updates": json.dumps(["message", "callback_query", "my_chat_member"])
+                    "allowed_updates": json.dumps(["message", "callback_query", "my_chat_member", "channel_post"])
                 },
                 timeout=35
             )
             data = r.json() if r.status_code == 200 else {}
             for upd in data.get("result", []):
                 offset = upd["update_id"] + 1
+
+                if upd.get("channel_post"):
+                    _track_channel_post(upd["channel_post"])
+                    continue
 
                 # 1. Auto-link when bot is made admin in a channel/group by owner
                 mcm = upd.get("my_chat_member")
@@ -958,7 +1037,7 @@ def telegram_command_listener(cfg):
                             target_ch = (tr.get("target_ch") if tr else None) or cfg.get("free_channel_id")
                             if not tr or not target_ch:
                                 continue
-                            txt = format_manual_update(kind, tr)
+                            txt = format_manual_update(kind, tr, cfg=cfg)
                             if kind == "be":
                                 tr["sl"] = tr["entry"]
                                 tr["status"] = "BE"
@@ -977,7 +1056,7 @@ def telegram_command_listener(cfg):
                         send_telegram(token, owner_id, f"✅ Update sent to group:\n\n{txt}")
                     elif cb_data.startswith("rcp_post_"):
                         period = cb_data.replace("rcp_post_", "")
-                        recap_txt = build_recap_card(period, cfg.get("free_channel_id"), cfg.get("session_tz_offset_hours", 5.5))
+                        recap_txt = build_recap_card(period, cfg.get("free_channel_id"), cfg.get("session_tz_offset_hours", 5.5), cfg=cfg)
                         target_ch = cfg.get("free_channel_id")
                         if target_ch:
                             send_telegram(token, target_ch, recap_txt)
@@ -1014,9 +1093,10 @@ def telegram_command_listener(cfg):
                     continue
 
                 if low in ("/week", "/recap", "/stats") or "weekly recap" in low:
-                    recap_txt = build_recap_card("week", cfg.get("free_channel_id"), cfg.get("session_tz_offset_hours", 5.5))
+                    ch_lbl, _ = _channel_meta(cfg.get("free_channel_id"), cfg)
+                    recap_txt = build_recap_card("week", cfg.get("free_channel_id"), cfg.get("session_tz_offset_hours", 5.5), cfg=cfg)
                     kb = {"inline_keyboard": [[
-                        {"text": "✅ Post Recap to Channel", "callback_data": "rcp_post_week"},
+                        {"text": f"✅ Post to {ch_lbl.split()[0]}", "callback_data": "rcp_post_week"},
                         {"text": "❌ Close", "callback_data": "rcp_close"}
                     ]]}
                     send_telegram(token, owner_id, recap_txt, reply_markup=kb)
@@ -1024,12 +1104,58 @@ def telegram_command_listener(cfg):
 
                 if low in ("/today", "/month", "/all"):
                     per = low.lstrip("/")
-                    recap_txt = build_recap_card(per, cfg.get("free_channel_id"), cfg.get("session_tz_offset_hours", 5.5))
+                    ch_lbl, _ = _channel_meta(cfg.get("free_channel_id"), cfg)
+                    tgt = None if per == "all" else cfg.get("free_channel_id")
+                    recap_txt = build_recap_card(per, tgt, cfg.get("session_tz_offset_hours", 5.5), cfg=cfg)
                     kb = {"inline_keyboard": [[
-                        {"text": "✅ Post Recap to Channel", "callback_data": f"rcp_post_{per}"},
+                        {"text": f"✅ Post to {ch_lbl.split()[0]}", "callback_data": f"rcp_post_{per}"},
                         {"text": "❌ Close", "callback_data": "rcp_close"}
                     ]]}
                     send_telegram(token, owner_id, recap_txt, reply_markup=kb)
+                    continue
+
+                if low == "/free":
+                    cfg["free_channel_id"] = "-1003720028455"
+                    save_config(cfg)
+                    send_telegram(token, owner_id, "✅ Active Target switched to: <b>FREE (@shenexfxfree)</b>")
+                    continue
+
+                if low == "/vip":
+                    cfg["free_channel_id"] = str(cfg.get("vip_channel_id", "-1004444243332"))
+                    save_config(cfg)
+                    send_telegram(token, owner_id, "✅ Active Target switched to: <b>VIP</b>")
+                    continue
+
+                if low.startswith("/log"):
+                    # /log buy 3780 3772 3804 tp   (or sl / be)
+                    parts = text.split()
+                    if len(parts) < 6:
+                        send_telegram(token, owner_id, "⚠️ Format: <code>/log buy entry sl tp tp</code> (or <code>sl</code> / <code>be</code>)")
+                    else:
+                        act = "BUY" if parts[1].lower().startswith("b") else "SELL"
+                        ent, sl_v, tp_v = float(parts[2]), float(parts[3]), float(parts[4])
+                        res_tok = parts[5].upper()
+                        risk = max(abs(ent - sl_v), 0.01)
+                        rr_v = round(abs(tp_v - ent) / risk, 1) if res_tok == "TP" else (0.0 if res_tok == "BE" else -1.0)
+                        now_local = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=cfg.get("session_tz_offset_hours", 5.5))
+                        tid = _next_id()
+                        with MANUAL_TRADES_LOCK:
+                            MANUAL_ACTIVE_TRADES[tid] = {
+                                "id": tid,
+                                "timestamp": int(time.time()),
+                                "date": now_local.strftime("%Y-%m-%d"),
+                                "action": act,
+                                "entry": ent,
+                                "sl": sl_v,
+                                "tps": [tp_v],
+                                "tp_hits": [res_tok == "TP"],
+                                "target_ch": cfg.get("free_channel_id") or "-1003720028455",
+                                "status": res_tok if res_tok in ("TP", "SL", "BE") else "TP",
+                                "hit_rr": rr_v,
+                                "closed": True
+                            }
+                            save_trades()
+                        send_telegram(token, owner_id, f"✅ Logged Trade #{tid}: {act} @ {ent:.2f} → <b>{res_tok}</b> (<code>{rr_v:+.1f}R</code>)")
                     continue
 
                 if low == "/history":
@@ -1062,7 +1188,7 @@ def telegram_command_listener(cfg):
                         if not tr:
                             send_telegram(token, owner_id, "⚠️ දැනට Active Manual Trade එකක් නැහැ.")
                             continue
-                        txt = format_manual_update(kind, tr)
+                        txt = format_manual_update(kind, tr, cfg=cfg)
                         target_ch = tr.get("target_ch") or cfg.get("free_channel_id")
                         if kind == "be":
                             tr["sl"] = tr["entry"]
@@ -1086,11 +1212,12 @@ def telegram_command_listener(cfg):
                 if low.startswith("/setchannel"):
                     parts = text.split(maxsplit=1)
                     if len(parts) < 2:
-                        send_telegram(token, owner_id, "⚠️ Format: <code>/setchannel -100xxxxxxxxxx</code> හෝ <code>/setchannel @channelname</code>")
+                        send_telegram(token, owner_id, "⚠️ Format: <code>/setchannel @shenexfxfree</code> හෝ <code>/setchannel -100xxxxxxxxxx</code>")
                     else:
-                        cfg["free_channel_id"] = parts[1].strip()
+                        cfg["free_channel_id"] = resolve_channel_id(parts[1], token=token, cfg=cfg)
                         save_config(cfg)
-                        send_telegram(token, owner_id, f"✅ Target Group saved: <code>{cfg['free_channel_id']}</code>")
+                        ch_lbl, _ = _channel_meta(cfg["free_channel_id"], cfg)
+                        send_telegram(token, owner_id, f"✅ Target Group saved: <b>{ch_lbl}</b> (<code>{cfg['free_channel_id']}</code>)")
                     continue
 
                 parsed, err = parse_manual_command(text, cfg)
@@ -1103,11 +1230,13 @@ def telegram_command_listener(cfg):
                     else:
                         pid = _next_id()
                         pending_signals[pid] = {"card": card, "parsed": parsed}
+                        ch_lbl, _ = _channel_meta(cfg.get("free_channel_id"), cfg)
+                        btn_lbl = "✅ Send to FREE" if "FREE" in ch_lbl else ("✅ Send to VIP" if ch_lbl == "VIP" else "✅ Send to Group")
                         kb = {"inline_keyboard": [[
-                            {"text": "✅ Send to Group", "callback_data": f"ms_send_{pid}"},
+                            {"text": btn_lbl, "callback_data": f"ms_send_{pid}"},
                             {"text": "❌ Cancel", "callback_data": f"ms_cancel_{pid}"}
                         ]]}
-                        send_telegram(token, owner_id, f"<b>PREVIEW:</b>\n\n{card}", reply_markup=kb)
+                        send_telegram(token, owner_id, f"<b>PREVIEW ({ch_lbl}):</b>\n\n{card}", reply_markup=kb)
         except Exception as e:
             print(f"[TG LISTENER WARN] {e}", flush=True)
             time.sleep(5)
@@ -1122,6 +1251,14 @@ def main():
     token = cfg.get("bot_token")
     channel_id = cfg.get("chat_id")
     personal_id = cfg.get("personal_chat_id")
+
+    resolved_free = resolve_channel_id(cfg.get("free_channel_id"), token=token, cfg=cfg)
+    if resolved_free and resolved_free != cfg.get("free_channel_id"):
+        cfg["free_channel_id"] = resolved_free
+        save_config(cfg)
+
+    with MANUAL_TRADES_LOCK:
+        MANUAL_ACTIVE_TRADES.update(load_trades())
 
     target_chats = []
     if channel_id:
@@ -1262,7 +1399,7 @@ def main():
                                 mtr["status"] = "SL"
                                 mtr["hit_rr"] = -1.0
                             save_trades()
-                            sl_txt = format_manual_update("be_hit" if was_be else "sl", mtr)
+                            sl_txt = format_manual_update("be_hit" if was_be else "sl", mtr, cfg=cfg)
                             send_telegram(token, ch_list, sl_txt)
                             print(f"[MANUAL TRADE #{mtr['id']}] {'BE' if was_be else 'SL'} Hit at {mtr['sl']:.2f}", flush=True)
                     continue
@@ -1278,7 +1415,7 @@ def main():
                             if idx == len(mtr["tps"]) - 1:
                                 mtr["closed"] = True
                             save_trades()
-                            tp_txt = format_manual_update("tp", mtr, tp_idx=idx)
+                            tp_txt = format_manual_update("tp", mtr, tp_idx=idx, cfg=cfg)
                             send_telegram(token, ch_list, tp_txt)
                             print(f"[MANUAL TRADE #{mtr['id']}] TP{idx+1} Hit at {tp_val:.2f}", flush=True)
 
